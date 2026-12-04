@@ -430,7 +430,7 @@ let state = {
   savedSlips: [],
   apiKey: localStorage.getItem(STORAGE_KEY_FD) || "",
   oddsApiKey: localStorage.getItem(STORAGE_KEY_ODDS) || "",
-  proxyUrl: localStorage.getItem(STORAGE_KEY_PROXY) || "",
+  proxyUrl: normalizeProxyUrl(localStorage.getItem(STORAGE_KEY_PROXY) || ""),
   dateFrom: formatDateISO(0),
   dateTo: formatDateISO(7),
   europeOnly: true,
@@ -450,8 +450,29 @@ let state = {
 
 let pollTimer = null;
 
+function normalizeProxyUrl(raw) {
+  let u = (raw || "").trim();
+  if (!u) return "";
+  const parts = u.split(/\s+/);
+  u = parts[parts.length - 1];
+  if (u.includes("/") && !/^https?:\/\//i.test(u)) {
+    const segs = u.split("/").filter(Boolean);
+    const workerSeg = segs.find(s => s.includes("workers.dev") && s.includes("proxy")) || segs[segs.length - 1];
+    u = workerSeg;
+  }
+  if (!/^https?:\/\//i.test(u)) {
+    u = "https://" + u;
+  }
+  try {
+    const parsed = new URL(u);
+    return parsed.origin;
+  } catch (_) {
+    return u.replace(/\/+$/, "").replace(/\/(api|odds)$/i, "");
+  }
+}
+
 function getProxyBase(kind) {
-  const custom = (state.proxyUrl || "").trim().replace(/\/+$/, "");
+  const custom = normalizeProxyUrl(state.proxyUrl);
   if (custom) return `${custom}/${kind}`;
   if (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") {
     return `/${kind}`;
@@ -1154,7 +1175,7 @@ function saveSlip() {
 async function saveApiSettings() {
   const keyInput = document.getElementById("apiKeyInput").value.trim();
   const oddsInput = document.getElementById("oddsKeyInput").value.trim();
-  const proxyInput = document.getElementById("proxyUrlInput").value.trim().replace(/\/+$/, "").replace(/\/(api|odds)$/i, "");
+  const proxyInput = normalizeProxyUrl(document.getElementById("proxyUrlInput").value);
   const dFrom = document.getElementById("dateFromInput").value;
   const dTo = document.getElementById("dateToInput").value;
   state.apiKey = keyInput;
