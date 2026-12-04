@@ -687,7 +687,7 @@ async function syncLiveBookmakerOdds(leaguesPresent) {
     try {
       const url = `${base}/sports/${sport}/odds?regions=uk,eu&markets=h2h,totals&oddsFormat=decimal&apiKey=${encodeURIComponent(state.oddsApiKey.trim())}`;
       const res = await fetch(url);
-      if (!res.ok) continue;
+      if (res.status === 404 || !res.ok) continue;
       const arr = await res.json();
       if (Array.isArray(arr)) {
         okCount++;
@@ -1154,7 +1154,7 @@ function saveSlip() {
 async function saveApiSettings() {
   const keyInput = document.getElementById("apiKeyInput").value.trim();
   const oddsInput = document.getElementById("oddsKeyInput").value.trim();
-  const proxyInput = document.getElementById("proxyUrlInput").value.trim();
+  const proxyInput = document.getElementById("proxyUrlInput").value.trim().replace(/\/+$/, "").replace(/\/(api|odds)$/i, "");
   const dFrom = document.getElementById("dateFromInput").value;
   const dTo = document.getElementById("dateToInput").value;
   state.apiKey = keyInput;
@@ -1169,6 +1169,7 @@ async function saveApiSettings() {
   if (oddsInput) localStorage.setItem(STORAGE_KEY_ODDS, oddsInput);
   else localStorage.removeItem(STORAGE_KEY_ODDS);
 
+  document.getElementById("proxyUrlInput").value = proxyInput;
   if (proxyInput) localStorage.setItem(STORAGE_KEY_PROXY, proxyInput);
   else localStorage.removeItem(STORAGE_KEY_PROXY);
 
