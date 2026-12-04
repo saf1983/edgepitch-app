@@ -418,6 +418,27 @@ function formatDateISO(offsetDays) {
   return d.toISOString().slice(0, 10);
 }
 
+function normalizeProxyUrl(raw) {
+  let u = (raw || "").trim();
+  if (!u) return "";
+  const parts = u.split(/\s+/);
+  u = parts[parts.length - 1];
+  if (u.includes("/") && !/^https?:\/\//i.test(u)) {
+    const segs = u.split("/").filter(Boolean);
+    const workerSeg = segs.find(s => s.includes("workers.dev") && s.includes("proxy")) || segs[segs.length - 1];
+    u = workerSeg;
+  }
+  if (!/^https?:\/\//i.test(u)) {
+    u = "https://" + u;
+  }
+  try {
+    const parsed = new URL(u);
+    return parsed.origin;
+  } catch (_) {
+    return u.replace(/\/+$/, "").replace(/\/(api|odds)$/i, "");
+  }
+}
+
 let state = {
   root: "fixtures",
   league: "All",
@@ -450,27 +471,6 @@ let state = {
 
 let pollTimer = null;
 
-function normalizeProxyUrl(raw) {
-  let u = (raw || "").trim();
-  if (!u) return "";
-  const parts = u.split(/\s+/);
-  u = parts[parts.length - 1];
-  if (u.includes("/") && !/^https?:\/\//i.test(u)) {
-    const segs = u.split("/").filter(Boolean);
-    const workerSeg = segs.find(s => s.includes("workers.dev") && s.includes("proxy")) || segs[segs.length - 1];
-    u = workerSeg;
-  }
-  if (!/^https?:\/\//i.test(u)) {
-    u = "https://" + u;
-  }
-  try {
-    const parsed = new URL(u);
-    return parsed.origin;
-  } catch (_) {
-    return u.replace(/\/+$/, "").replace(/\/(api|odds)$/i, "");
-  }
-}
-
 function getProxyBase(kind) {
   const custom = normalizeProxyUrl(state.proxyUrl);
   if (custom) return `${custom}/${kind}`;
@@ -481,7 +481,7 @@ function getProxyBase(kind) {
 }
 
 function isProxyConfigured() {
-  return Boolean((state.proxyUrl || "").trim()) || window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
+  return Boolean(normalizeProxyUrl(state.proxyUrl)) || window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
 }
 
 function getActiveMatches() {
@@ -491,7 +491,7 @@ function getActiveMatches() {
 function normalizeTeamName(name) {
   return (name || "")
     .toLowerCase()
-    .replace(/fc|cf|ac|as|sc|sv|1\./g, "")
+    .replace(/ fc | cf | ac | as | sc | sv | 1\. /g, "")
     .replace(/saint-germain/g, "psg")
     .replace(/paris sg/g, "psg")
     .replace(/[^a-z0-9]/g, "");
@@ -663,8 +663,8 @@ async function fetchLiveH2HForMatch(matchId) {
           draws++;
         } else {
           const winnerNorm = ftH > ftA ? hNorm : aNorm;
-          if (winnerNorm.includes(refHome) || refHome.includes(winnerNorm)) homeWins++;
-          else if (winnerNorm.includes(refAway) || refAway.includes(winnerNorm)) awayWins++;
+          if (winnerNorm === refHome || winnerNorm.includes(refHome) || refHome.includes(winnerNorm)) homeWins++;
+          else if (winnerNorm === refAway || winnerNorm.includes(refAway) || refAway.includes(winnerNorm)) awayWins++;
         }
       }
       return {
@@ -749,7 +749,7 @@ async function syncFootballData() {
   } catch (err) {
     const isFile = window.location.protocol === "file:";
     state.apiError = isFile
-      ? "Blocked by browser CORS (file://). Run 'python proxy.py' and open http://localhost:8000/edgepitch-betting-app-v6.htm"
+      ? "Blocked by browser CORS (file://). Run a local server or set a Cloud Proxy URL in Settings."
       : (err.message || "Failed to fetch from football-data.org");
   } finally {
     state.loading = false;
@@ -851,7 +851,7 @@ function renderFixtures() {
     ? `<div class="status-banner err"><span>⚠️ ${state.apiError}</span><button class="secondary-btn" onclick="syncFootballData()">Retry</button></div>`
     : state.apiKey
       ? `<div class="status-banner"><span>🇪🇺 Live Fixtures &amp; H2H${state.oddsStatus ? ` • ${state.oddsStatus}` : ''}${state.lastSync ? ` (${state.lastSync})` : ''}</span><button class="secondary-btn" onclick="syncFootballData()">${state.loading ? '...' : 'Refresh'}</button></div>`
-      : `<div class="status-banner"><span>🇪🇺 Verified Toulouse–PSG H2H included. ${isFile ? 'Run proxy.py for live API.' : 'Add API keys in Settings for live H2H &amp; bookie odds.'}</span><button class="secondary-btn" onclick="switchRoot('settings')">API Keys</button></div>`;
+      : `<div class="status-banner"><span>🇪🇺 Verified Toulouse–PSG H2H included. ${isFile ? 'Use a local server or Cloud Proxy URL for live API.' : 'Add API keys in Settings for live H2H &amp; bookie odds.'}</span><button class="secondary-btn" onclick="switchRoot('settings')">API Keys</button></div>`;
 
   if (!list.length) {
     return `${banner}<div class="panel" style="text-align:center;padding:28px 14px">
@@ -1234,8 +1234,8 @@ function renderSettings() {
         <span>1. Cloud / Local Proxy &amp; API Keys</span>
         <span class="lineup-badge ${proxyReady ? 'live' : 'pending'}">${proxyReady ? '● Proxy Connected' : '⚠️ Add Cloud Proxy URL'}</span>
       </h3>
-      <div style="font-size:11px;color:var(--muted);margin-bottom:5px">Cloud Proxy URL (paste your free Cloudflare Worker URL to run on your phone without a PC):</div>
-      <input type="url" id="proxyUrlInput" class="text-input" placeholder="https://edgepitch-proxy.your-name.workers.dev" value="${state.proxyUrl}" />
+      <div style="font-size:11px;color:var(--muted);margin-bottom:5px">Cloud Proxy URL (paste your Cloudflare Worker URL):</div>
+      <input type="url" id="proxyUrlInput" class="text-input" placeholder="https://edgepitch-proxy.sfletcher943.workers.dev" value="${state.proxyUrl}" />
 
       <div style="font-size:11px;color:var(--muted);margin-bottom:5px"><code>football-data.org</code> API Token (pulls live fixtures, scores &amp; real H2H results):</div>
       <input type="password" id="apiKeyInput" class="text-input" placeholder="Paste football-data.org X-Auth-Token..." value="${state.apiKey}" />
