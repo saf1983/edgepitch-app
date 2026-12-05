@@ -216,6 +216,7 @@
 const STORAGE_KEY_FD = "edgepitch_fd_api_key_v1";
 const STORAGE_KEY_ODDS = "edgepitch_odds_api_key_v1";
 const STORAGE_KEY_PROXY = "edgepitch_cloud_proxy_url_v1";
+const STORAGE_KEY_AF = "edgepitch_apifootball_key_v1";
 
 const EUROPEAN_AREAS = new Set([
   "Europe", "England", "France", "Spain", "Germany", "Italy", "Netherlands", "Portugal",
@@ -418,27 +419,6 @@ function formatDateISO(offsetDays) {
   return d.toISOString().slice(0, 10);
 }
 
-function normalizeProxyUrl(raw) {
-  let u = (raw || "").trim();
-  if (!u) return "";
-  const parts = u.split(/\s+/);
-  u = parts[parts.length - 1];
-  if (u.includes("/") && !/^https?:\/\//i.test(u)) {
-    const segs = u.split("/").filter(Boolean);
-    const workerSeg = segs.find(s => s.includes("workers.dev") && s.includes("proxy")) || segs[segs.length - 1];
-    u = workerSeg;
-  }
-  if (!/^https?:\/\//i.test(u)) {
-    u = "https://" + u;
-  }
-  try {
-    const parsed = new URL(u);
-    return parsed.origin;
-  } catch (_) {
-    return u.replace(/\/+$/, "").replace(/\/(api|odds)$/i, "");
-  }
-}
-
 let state = {
   root: "fixtures",
   league: "All",
@@ -450,6 +430,7 @@ let state = {
   stake: 10,
   savedSlips: [],
   apiKey: localStorage.getItem(STORAGE_KEY_FD) || "",
+  apiFootballKey: localStorage.getItem(STORAGE_KEY_AF) || "",
   oddsApiKey: localStorage.getItem(STORAGE_KEY_ODDS) || "",
   proxyUrl: normalizeProxyUrl(localStorage.getItem(STORAGE_KEY_PROXY) || ""),
   dateFrom: formatDateISO(0),
@@ -471,21 +452,43 @@ let state = {
 
 let pollTimer = null;
 
+function normalizeProxyUrl(raw) {
+  let u = (raw || "").trim();
+  if (!u) return "";
+  const parts = u.split(/\s+/);
+  u = parts[parts.length - 1];
+  if (u.includes("/") && !/^https?:\/\//i.test(u)) {
+    const segs = u.split("/").filter(Boolean);
+    const workerSeg = segs.find(s => s.includes("workers.dev") && s.includes("proxy")) || segs[segs.length - 1];
+    u = workerSeg;
+  }
+  if (!/^https?:\/\//i.test(u)) {
+    u = "https://" + u;
+  }
+  try {
+    const parsed = new URL(u);
+    return parsed.origin;
+  } catch (_) {
+    return u.replace(/\/+$/, "").replace(/\/(api|odds)$/i, "");
+  }
+}
+
 function getProxyBase(kind) {
   const custom = normalizeProxyUrl(state.proxyUrl);
   if (custom) return `${custom}/${kind}`;
   if (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") {
     return `/${kind}`;
   }
+  if (kind === "apifootball") return "https://v3.football.api-sports.io";
   return kind === "api" ? "https://api.football-data.org/v4" : "https://api.the-odds-api.com/v4";
 }
 
 function isProxyConfigured() {
-  return Boolean(normalizeProxyUrl(state.proxyUrl)) || window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
+  return Boolean((state.proxyUrl || "").trim()) || window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
 }
 
 function getActiveMatches() {
-  return (state.apiKey && state.liveMatches.length) ? state.liveMatches : DEMO_MATCHES;
+  return ((state.apiFootballKey || state.apiKey) && state.liveMatches.length) ? state.liveMatches : DEMO_MATCHES;
 }
 
 function normalizeTeamName(name) {
@@ -720,6 +723,128 @@ async function syncLiveBookmakerOdds(leaguesPresent) {
   state.oddsStatus = okCount ? `Live Odds (${Object.keys(newMap).length} matches)` : "Odds API check key/quota";
 }
 
+function normalizeApiFootballFixture(item) {
+  const f = item.fixture || {};
+  const t = item.teams || {};
+  const g = item.goals || {};
+  const sc = item.score || {};
+  const lg = item.league || {};
+  const raw = {
+    id: f.id,
+    utcDate: f.date || new Date().toISOString(),
+    status: f.status?.short || "NS",
+    venue: f.venue?.name || `${t.home?.name || "Home"} Stadium`,
+    area: { name: lg.country || "Europe" },
+    competition: { name: lg.name || "Competition" },
+    homeTeam: { name: t.home?.name || "Home", shortName: t.home?.name || "Home" },
+    awayTeam: { name: t.away?.name || "Away", shortName: t.away?.name || "Away" },
+    score: {
+      fullTime: { home: g.home ?? null, away: g.away ?? null },
+      halfTime: { home: sc.halftime?.home ?? null, away: sc.halftime?.away ?? null }
+    },
+    _afHomeId: t.home?.id,
+    _afAwayId: t.away?.id
+  };
+  const syn = buildSynthesizedData(raw);
+  syn._afHomeId = t.home?.id;
+  syn._afAwayId = t.away?.id;
+  if (syn.status === "FT") syn.status = "FINISHED";
+  if (["1H", "2H", "HT", "ET", "LIVE"].includes(syn.status)) syn.status = "IN_PLAY";
+  return syn;
+}
+
+async function fetchApiFootballH2H(matchObj) {
+  if (!state.apiFootballKey || !matchObj?._afHomeId || !matchObj?._afAwayId) return;
+  const cacheKey = String(matchObj.id);
+  if (state.h2hCache[cacheKey] || state.h2hLoadingId === cacheKey) return;
+  state.h2hLoadingId = cacheKey;
+  render();
+  try {
+    const base = getProxyBase("apifootball");
+    const res = await fetch(`${base}/fixtures/headtohead?h2h=${matchObj._afHomeId}-${matchObj._afAwayId}&last=8`, {
+      headers: { "x-apisports-key": state.apiFootballKey.trim() }
+    });
+    if (!res.ok) throw new Error(`API-Football H2H HTTP ${res.status}`);
+    const data = await res.json();
+    const rows = data.response || [];
+    let homeWins = 0, draws = 0, awayWins = 0;
+    const refHome = normalizeTeamName(matchObj.home);
+    const refAway = normalizeTeamName(matchObj.away);
+    const list = rows.map(r => {
+      const dt = new Date(r.fixture?.date || Date.now());
+      const dStr = dt.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+      const hName = r.teams?.home?.name || "Home";
+      const aName = r.teams?.away?.name || "Away";
+      const ftH = r.goals?.home;
+      const ftA = r.goals?.away;
+      if (ftH !== null && ftH !== undefined && ftA !== null && ftA !== undefined) {
+        if (ftH === ftA) {
+          draws++;
+        } else {
+          const wNorm = normalizeTeamName(ftH > ftA ? hName : aName);
+          if (wNorm === refHome || wNorm.includes(refHome) || refHome.includes(wNorm)) homeWins++;
+          else if (wNorm === refAway || wNorm.includes(refAway) || refAway.includes(wNorm)) awayWins++;
+        }
+      }
+      return {
+        date: dStr,
+        score: `${hName} ${ftH ?? "-"} - ${ftA ?? "-"} ${aName}`,
+        stats: r.league?.name || ""
+      };
+    });
+    state.h2hCache[cacheKey] = {
+      summary: { matches: list.length, homeWins, draws, awayWins },
+      matches: list
+    };
+    const target = state.liveMatches.find(x => x.id === cacheKey);
+    if (target) {
+      target.h2hSummary = state.h2hCache[cacheKey].summary;
+      target.h2h = state.h2hCache[cacheKey].matches;
+      target.h2hSource = "● Live API-Football H2H";
+    }
+  } catch (e) {
+    const target = state.liveMatches.find(x => x.id === cacheKey);
+    if (target) target.h2hSource = `⚠️ ${e.message}`;
+  } finally {
+    state.h2hLoadingId = null;
+    render();
+  }
+}
+
+async function syncApiFootball() {
+  state.loading = true;
+  state.apiError = "";
+  render();
+  try {
+    const base = getProxyBase("apifootball");
+    const targetDate = state.dateFrom || formatDateISO(0);
+    const res = await fetch(`${base}/fixtures?date=${encodeURIComponent(targetDate)}`, {
+      headers: { "x-apisports-key": state.apiFootballKey.trim() }
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.message || `HTTP ${res.status} from API-Football`);
+    }
+    if (data.errors && Object.keys(data.errors).length) {
+      const firstErr = Object.values(data.errors)[0];
+      throw new Error(String(firstErr));
+    }
+    const items = data.response || [];
+    state.liveMatches = items.map(normalizeApiFootballFixture);
+    state.lastSync = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    if (state.matchId) {
+      const cur = state.liveMatches.find(x => x.id === state.matchId);
+      if (cur) fetchApiFootballH2H(cur);
+    }
+    setupPolling();
+  } catch (err) {
+    state.apiError = err.message || "Failed to fetch from API-Football";
+  } finally {
+    state.loading = false;
+    render();
+  }
+}
+
 async function syncFootballData() {
   if (!state.apiKey) return;
   state.loading = true;
@@ -759,9 +884,10 @@ async function syncFootballData() {
 
 function setupPolling() {
   if (pollTimer) clearInterval(pollTimer);
-  if (!state.apiKey) return;
+  if (!state.apiKey && !state.apiFootballKey) return;
   const hasInPlay = getActiveMatches().some(m => m.status === "IN_PLAY" || m.status === "PAUSED" || m.status === "LIVE");
-  pollTimer = setInterval(syncFootballData, hasInPlay ? 60000 : 300000);
+  const pollFn = state.apiFootballKey ? syncApiFootball : syncFootballData;
+  pollTimer = setInterval(pollFn, hasInPlay ? 60000 : 300000);
 }
 
 function getVisibleMatches() {
@@ -775,10 +901,10 @@ function getVisibleMatches() {
 
 function renderHeaderStatus() {
   const badge = document.getElementById("modeBadge");
-  if (state.apiKey && state.liveMatches.length) {
+  if ((state.apiFootballKey || state.apiKey) && state.liveMatches.length) {
     badge.className = "mode-pill live";
     badge.textContent = `● Live (${getVisibleMatches().length})${state.oddsApiKey ? ' + Odds' : ''}`;
-  } else if (state.apiKey) {
+  } else if (state.apiFootballKey || state.apiKey) {
     badge.className = "mode-pill demo";
     badge.textContent = state.loading ? "Syncing..." : "API Ready";
   } else {
@@ -828,7 +954,9 @@ function openMatch(id) {
   const m = getActiveMatches().find(x => x.id === id);
   const lastRow = m.lineups.homeRows[m.lineups.homeRows.length - 1];
   state.selectedPlayer = lastRow[0];
-  fetchLiveH2HForMatch(id);
+  const clickedMatch = getActiveMatches().find(x => x.id === id);
+  if (state.apiFootballKey && clickedMatch?._afHomeId) fetchApiFootballH2H(clickedMatch);
+  else fetchLiveH2HForMatch(id);
   render();
 }
 
@@ -846,11 +974,12 @@ function renderFixtures() {
   const visible = getVisibleMatches();
   const list = state.league === "All" ? visible : visible.filter(m => m.league === state.league);
   const isFile = window.location.protocol === "file:";
+  const hasKey = Boolean(state.apiFootballKey || state.apiKey);
 
   const banner = state.apiError
-    ? `<div class="status-banner err"><span>⚠️ ${state.apiError}</span><button class="secondary-btn" onclick="syncFootballData()">Retry</button></div>`
-    : state.apiKey
-      ? `<div class="status-banner"><span>🇪🇺 Live Fixtures &amp; H2H${state.oddsStatus ? ` • ${state.oddsStatus}` : ''}${state.lastSync ? ` (${state.lastSync})` : ''}</span><button class="secondary-btn" onclick="syncFootballData()">${state.loading ? '...' : 'Refresh'}</button></div>`
+    ? `<div class="status-banner err"><span>⚠️ ${state.apiError}</span><button class="secondary-btn" onclick="${state.apiFootballKey ? 'syncApiFootball()' : 'syncFootballData()'}">Retry</button></div>`
+    : hasKey
+      ? `<div class="status-banner"><span>🇪🇺 Live Fixtures &amp; H2H${state.oddsStatus ? ` • ${state.oddsStatus}` : ''}${state.lastSync ? ` (${state.lastSync})` : ''}</span><button class="secondary-btn" onclick="${state.apiFootballKey ? 'syncApiFootball()' : 'syncFootballData()'}">${state.loading ? '...' : 'Refresh'}</button></div>`
       : `<div class="status-banner"><span>🇪🇺 Verified Toulouse–PSG H2H included. ${isFile ? 'Use a local server or Cloud Proxy URL for live API.' : 'Add API keys in Settings for live H2H &amp; bookie odds.'}</span><button class="secondary-btn" onclick="switchRoot('settings')">API Keys</button></div>`;
 
   if (!list.length) {
@@ -898,7 +1027,7 @@ function renderFixtures() {
         </div>
       </div>`;
     }).join("")}
-    <div class="disclaimer">EdgePitch AI • Live H2H via football-data.org • Live Odds via The Odds API • 18+</div>
+    <div class="disclaimer">EdgePitch AI • Live H2H &amp; Fixtures via API-Football / football-data.org • Live Odds via The Odds API • 18+</div>
   `;
 }
 
@@ -957,10 +1086,10 @@ function renderMatchDetail() {
           </div>
         ` : ''}
         ${isFetchingH2H
-          ? `<div style="font-size:12px;color:var(--muted);padding:8px 0">Fetching real head-to-head results from football-data.org...</div>`
+          ? `<div style="font-size:12px;color:var(--muted);padding:8px 0">Fetching real head-to-head results...</div>`
           : m.h2h.length
             ? m.h2h.map(h => `<div class="h2h-item"><span><strong>${h.score}</strong> <span style="color:var(--muted)">(${h.date})</span></span><span style="color:var(--gold)">${h.stats}</span></div>`).join("")
-            : `<div style="font-size:12px;color:var(--muted);padding:6px 0">No fabricated H2H shown. Add your <code>football-data.org</code> key in Settings to load real past meetings automatically.</div>`
+            : `<div style="font-size:12px;color:var(--muted);padding:6px 0">No fabricated H2H shown. Add your API key in Settings to load real past meetings automatically.</div>`
         }
       </div>
 
@@ -1072,310 +1201,4 @@ function renderMatchDetail() {
           <span style="color:var(--gold)">${activeLegs.length} Legs On</span>
         </h3>
         <div class="filter-pills">
-          ${cats.map(c => `<button class="f-pill ${state.builderCat === c ? 'active' : ''}" onclick="setBuilderCat('${c}')">${c}</button>`).join("")}
-        </div>
-        <div style="display:flex;justify-content:flex-end;gap:6px;margin-bottom:8px">
-          <button class="secondary-btn" onclick="selectAllLegs(true)">Select All (${m.builderLegs.length})</button>
-          <button class="secondary-btn" onclick="selectAllLegs(false)">Clear All</button>
-        </div>
-        ${!released ? `<div style="font-size:11px;color:var(--gold);margin-bottom:8px">⚠️ Player prop legs auto-verify once official lineups release 60 mins before kickoff.</div>` : ''}
-        ${filteredLegs.map((l) => {
-          const realIdx = m.builderLegs.findIndex(x => x.id === l.id);
-          return `
-          <label class="leg-item ${l.on ? 'selected' : ''}">
-            <input type="checkbox" ${l.on ? "checked" : ""} onchange="toggleLeg(${realIdx})" />
-            <div class="leg-info">
-              <span class="leg-cat">${l.cat || 'Market'}</span>
-              <div class="leg-title">${l.title}</div>
-              <div class="leg-reason">${l.reason}</div>
-            </div>
-            <div class="leg-odd">@ ${l.odd.toFixed(2)}</div>
-          </label>`;
-        }).join("")}
-        <div class="stake-box">
-          <div>
-            <div style="font-size:11px;color:var(--muted)">Combined Mega Odds (${activeLegs.length} legs)</div>
-            <div style="font-size:18px;font-weight:900;color:var(--gold)">${activeLegs.length ? combinedOdd.toFixed(2) : "0.00"}</div>
-          </div>
-          <div>
-            <span style="font-size:12px;color:var(--muted);margin-right:4px">Stake £</span>
-            <input type="number" min="1" value="${state.stake}" oninput="updateStake(this.value)" />
-          </div>
-        </div>
-        <button class="cta-btn" onclick="saveSlip()">Save Mega Bet Builder (Est. Return £${ret})</button>
-      </div>
-    `;
-  }
-
-  return `
-    <button class="back-btn" onclick="backToFixtures()">← Back to Fixtures</button>
-    <div class="detail-hero">
-      <div style="font-size:11px;color:var(--muted);margin-bottom:6px">${m.country} • ${m.league} • ${m.date} ${m.time} GMT</div>
-      <div style="display:flex;justify-content:space-between;align-items:center">
-        <div style="font-size:16px;font-weight:800">${m.home}</div>
-        <div style="font-size:12px;color:var(--gold);font-weight:800">${(ft && ft.home !== null) ? `${ft.home} - ${ft.away}` : 'VS'}</div>
-        <div style="font-size:16px;font-weight:800;text-align:right">${m.away}</div>
-      </div>
-    </div>
-    <div class="sub-tabs">
-      <button class="sub-tab ${state.subTab === 'predictions' ? 'active' : ''}" onclick="setSubTab('predictions')">H2H &amp; Odds</button>
-      <button class="sub-tab ${state.subTab === 'lineups' ? 'active' : ''}" onclick="setSubTab('lineups')">Lineups &amp; Props</button>
-      <button class="sub-tab ${state.subTab === 'builder' ? 'active' : ''}" onclick="setSubTab('builder')">Mega Builder</button>
-    </div>
-    ${body}
-  `;
-}
-
-function setBuilderCat(c) { state.builderCat = c; render(); }
-function selectAllLegs(val) {
-  const m = getActiveMatches().find(x => x.id === state.matchId);
-  if (!m) return;
-  m.builderLegs.forEach(l => l.on = val);
-  render();
-}
-function togglePreviewLineups() { state.previewUnreleasedLineups = !state.previewUnreleasedLineups; render(); }
-function toggleEuropeOnly() { state.europeOnly = !state.europeOnly; render(); }
-function setSubTab(t) { state.subTab = t; render(); }
-function backToFixtures() { state.matchId = null; render(); }
-function setLineupSide(s) {
-  state.lineupSide = s;
-  const m = getActiveMatches().find(x => x.id === state.matchId);
-  const rows = s === "home" ? m.lineups.homeRows : m.lineups.awayRows;
-  state.selectedPlayer = rows[rows.length - 1][0];
-  render();
-}
-function selectPlayer(r, p) {
-  const m = getActiveMatches().find(x => x.id === state.matchId);
-  const rows = state.lineupSide === "home" ? m.lineups.homeRows : m.lineups.awayRows;
-  state.selectedPlayer = rows[r][p];
-  render();
-}
-function toggleLeg(idx) {
-  const m = getActiveMatches().find(x => x.id === state.matchId);
-  m.builderLegs[idx].on = !m.builderLegs[idx].on;
-  render();
-}
-function updateStake(val) { state.stake = Math.max(1, Number(val) || 1); render(); }
-function saveSlip() {
-  const m = getActiveMatches().find(x => x.id === state.matchId);
-  const activeLegs = m.builderLegs.filter(l => l.on);
-  if (!activeLegs.length) return;
-  const odds = (activeLegs.reduce((a, b) => a * b.odd, 1) * Math.pow(0.955, Math.max(0, activeLegs.length - 1))).toFixed(2);
-  state.savedSlips.unshift({
-    match: `${m.home} vs ${m.away}`,
-    legs: activeLegs.map(l => l.title),
-    odds,
-    stake: state.stake,
-    ret: (state.stake * Number(odds)).toFixed(2)
-  });
-  updateNav();
-  switchRoot("slip");
-}
-
-async function saveApiSettings() {
-  const keyInput = document.getElementById("apiKeyInput").value.trim();
-  const oddsInput = document.getElementById("oddsKeyInput").value.trim();
-  const proxyInput = normalizeProxyUrl(document.getElementById("proxyUrlInput").value);
-  const dFrom = document.getElementById("dateFromInput").value;
-  const dTo = document.getElementById("dateToInput").value;
-  state.apiKey = keyInput;
-  state.oddsApiKey = oddsInput;
-  state.proxyUrl = proxyInput;
-  if (dFrom) state.dateFrom = dFrom;
-  if (dTo) state.dateTo = dTo;
-
-  if (keyInput) localStorage.setItem(STORAGE_KEY_FD, keyInput);
-  else localStorage.removeItem(STORAGE_KEY_FD);
-
-  if (oddsInput) localStorage.setItem(STORAGE_KEY_ODDS, oddsInput);
-  else localStorage.removeItem(STORAGE_KEY_ODDS);
-
-  document.getElementById("proxyUrlInput").value = proxyInput;
-  if (proxyInput) localStorage.setItem(STORAGE_KEY_PROXY, proxyInput);
-  else localStorage.removeItem(STORAGE_KEY_PROXY);
-
-  if (keyInput) {
-    await syncFootballData();
-  } else {
-    state.liveMatches = [];
-    state.apiError = "";
-    if (oddsInput) {
-      await syncLiveBookmakerOdds(["Premier League", "Ligue 1", "La Liga", "Bundesliga", "Serie A"]);
-    }
-    render();
-  }
-}
-
-function clearApiKeys() {
-  localStorage.removeItem(STORAGE_KEY_FD);
-  localStorage.removeItem(STORAGE_KEY_ODDS);
-  localStorage.removeItem(STORAGE_KEY_PROXY);
-  state.apiKey = "";
-  state.proxyUrl = "";
-  state.oddsApiKey = "";
-  state.liveMatches = [];
-  state.liveOddsMap = {};
-  state.apiError = "";
-  if (pollTimer) clearInterval(pollTimer);
-  render();
-}
-
-function renderSettings() {
-  const all = getActiveMatches().filter(m => !state.europeOnly || EUROPEAN_AREAS.has(m.country));
-  const countries = [...new Set(all.map(m => m.country))];
-  const leagues = [...new Set(all.map(m => m.league))];
-  const proxyReady = isProxyConfigured();
-
-  return `
-    <div class="section-title"><span>Live Data &amp; Odds Connections</span></div>
-
-    <div class="panel">
-      <h3>
-        <span>1. Cloud / Local Proxy &amp; API Keys</span>
-        <span class="lineup-badge ${proxyReady ? 'live' : 'pending'}">${proxyReady ? '● Proxy Connected' : '⚠️ Add Cloud Proxy URL'}</span>
-      </h3>
-      <div style="font-size:11px;color:var(--muted);margin-bottom:5px">Cloud Proxy URL (paste your Cloudflare Worker URL):</div>
-      <input type="url" id="proxyUrlInput" class="text-input" placeholder="https://edgepitch-proxy.sfletcher943.workers.dev" value="${state.proxyUrl}" />
-
-      <div style="font-size:11px;color:var(--muted);margin-bottom:5px"><code>football-data.org</code> API Token (pulls live fixtures, scores &amp; real H2H results):</div>
-      <input type="password" id="apiKeyInput" class="text-input" placeholder="Paste football-data.org X-Auth-Token..." value="${state.apiKey}" />
-
-      <div style="font-size:11px;color:var(--muted);margin:6px 0 5px"><code>the-odds-api.com</code> API Key (optional — pulls live UK/EU bookmaker odds):</div>
-      <input type="password" id="oddsKeyInput" class="text-input" placeholder="Paste The Odds API key (free 500 credits/mo)..." value="${state.oddsApiKey}" />
-
-      <div class="date-grid">
-        <div>
-          <div style="font-size:10px;color:var(--muted);margin-bottom:3px">From Date</div>
-          <input type="date" id="dateFromInput" class="text-input" value="${state.dateFrom}" />
-        </div>
-        <div>
-          <div style="font-size:10px;color:var(--muted);margin-bottom:3px">To Date</div>
-          <input type="date" id="dateToInput" class="text-input" value="${state.dateTo}" />
-        </div>
-      </div>
-      <div style="display:flex;gap:8px">
-        <button class="cta-btn" style="flex:1" onclick="saveApiSettings()">${state.loading ? 'Syncing Live Data...' : 'Save & Sync Live Fixtures, H2H & Odds'}</button>
-        ${(state.apiKey || state.oddsApiKey) ? `<button class="danger-btn" onclick="clearApiKeys()">Clear</button>` : ''}
-      </div>
-      ${state.apiError ? `<div style="font-size:11px;color:#fca5a5;margin-top:8px">⚠️ ${state.apiError}</div>` : ''}
-    </div>
-
-    <div class="panel">
-      <h3><span>Region Scope</span></h3>
-      <label class="setting-row">
-        <div>
-          <div>🇪🇺 European Competitions Only</div>
-          <div style="font-size:11px;color:var(--muted)">Premier League, La Liga, Bundesliga, Serie A, Ligue 1, Eredivisie, Primeira Liga &amp; UCL</div>
-        </div>
-        <input type="checkbox" ${state.europeOnly ? 'checked' : ''} onchange="toggleEuropeOnly()" />
-      </label>
-    </div>
-
-    <div class="panel">
-      <h3><span>European Countries &amp; UEFA</span></h3>
-      ${countries.map(c => `
-        <label class="setting-row">
-          <span>${c}</span>
-          <input type="checkbox" ${state.enabledCountries[c] !== false ? 'checked' : ''} onchange="toggleCountry('${c.replace(/'/g, "'")}')" />
-        </label>
-      `).join("")}
-    </div>
-
-    <div class="panel">
-      <h3><span>Competitions</span></h3>
-      ${leagues.map(l => `
-        <label class="setting-row">
-          <span>${l}</span>
-          <input type="checkbox" ${state.enabledLeagues[l] !== false ? 'checked' : ''} onchange="toggleLeagueSetting('${l.replace(/'/g, "'")}')" />
-        </label>
-      `).join("")}
-    </div>
-
-    <div class="panel">
-      <h3>
-        <span>Select Specific Games (${all.length})</span>
-        <div style="display:flex;gap:6px">
-          <button class="secondary-btn" onclick="setAllGames(true)">All</button>
-          <button class="secondary-btn" onclick="setAllGames(false)">None</button>
-        </div>
-      </h3>
-      ${all.map(m => `
-        <label class="setting-row">
-          <div>
-            <div style="font-weight:700">${m.home} vs ${m.away}</div>
-            <div style="font-size:11px;color:var(--muted)">${m.country} • ${m.league} • ${m.date} ${m.time} GMT</div>
-          </div>
-          <input type="checkbox" ${!state.disabledMatches[m.id] ? 'checked' : ''} onchange="toggleMatchSetting('${m.id}')" />
-        </label>
-      `).join("")}
-    </div>
-  `;
-}
-
-function toggleCountry(c) { state.enabledCountries[c] = state.enabledCountries[c] === false ? true : false; render(); }
-function toggleLeagueSetting(l) { state.enabledLeagues[l] = state.enabledLeagues[l] === false ? true : false; render(); }
-function toggleMatchSetting(id) { state.disabledMatches[id] = !state.disabledMatches[id]; render(); }
-function setAllGames(val) { getActiveMatches().forEach(m => state.disabledMatches[m.id] = !val); render(); }
-
-function renderSlip() {
-  if (!state.savedSlips.length) {
-    return `<div class="panel" style="text-align:center;padding:28px 14px">
-      <div style="font-size:28px;margin-bottom:8px">🎫</div>
-      <strong>No Saved Bet Builders Yet</strong>
-      <p style="font-size:12px;color:var(--muted);margin-top:6px">Open any European fixture, pick from 10+ markets or player props, and save your mega slip here.</p>
-    </div>`;
-  }
-  return `
-    <div class="section-title"><span>Saved Bet Builders</span><span>${state.savedSlips.length} Slips</span></div>
-    ${state.savedSlips.map(s => `
-      <div class="panel">
-        <div style="display:flex;justify-content:space-between;margin-bottom:8px">
-          <strong>${s.match}</strong>
-          <span class="prob-chip">@ ${s.odds} (${s.legs.length} legs)</span>
-        </div>
-        <ul style="padding-left:16px;font-size:12px;color:#cbd5e1;margin-bottom:10px">
-          ${s.legs.map(l => `<li style="margin-bottom:3px">${l}</li>`).join("")}
-        </ul>
-        <div style="display:flex;justify-content:space-between;font-size:12px;border-top:1px solid var(--border);padding-top:8px">
-          <span>Stake: <strong>£${s.stake}</strong></span>
-          <span style="color:var(--green)">Est. Return: <strong>£${s.ret}</strong></span>
-        </div>
-      </div>
-    `).join("")}
-  `;
-}
-
-function renderModel() {
-  return `
-    <div class="panel">
-      <h3><span>Live Data Sources &amp; Transparency</span></h3>
-      <p style="font-size:12px;color:#cbd5e1;line-height:1.5;margin-bottom:10px">
-        <strong>1. Real H2H Results:</strong> Opening any live fixture queries <code>/v4/matches/{id}/head2head</code> on <code>football-data.org</code> to pull verified past meetings and win/draw/loss aggregates. No fake H2H scores are generated.
-      </p>
-      <p style="font-size:12px;color:#cbd5e1;line-height:1.5;margin-bottom:10px">
-        <strong>2. Live Bookmaker Odds:</strong> Adding a free key from <code>the-odds-api.com</code> in Settings fetches live UK/EU bookmaker decimal prices (1X2 and Over/Under 2.5) and labels the exact bookmaker source.
-      </p>
-      <p style="font-size:12px;color:#cbd5e1;line-height:1.5">
-        <strong>3. Mega Bet Builder:</strong> Stack 10+ markets and one-tap player props across 5 categories with automatic polling every 60 seconds during live matches.
-      </p>
-    </div>
-  `;
-}
-
-function render() {
-  renderTabs();
-  const main = document.getElementById("mainContent");
-  if (state.root === "slip") main.innerHTML = renderSlip();
-  else if (state.root === "settings") main.innerHTML = renderSettings();
-  else if (state.root === "model") main.innerHTML = renderModel();
-  else if (state.matchId) main.innerHTML = renderMatchDetail();
-  else main.innerHTML = renderFixtures();
-}
-
-render();
-if (state.apiKey) {
-  syncFootballData();
-}
-</script>
-</body>
-</html>
+          ${cats.map(c => `<button class="f-pill ${
